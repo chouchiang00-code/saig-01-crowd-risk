@@ -1,0 +1,9 @@
+numpy==2.3.5
+pillow==12.2.0
+onnxruntime-directml==1.24.4 ; sys_platform == "win32" and platform_machine == "AMD64"
+onnxruntime==1.23.2 ; sys_platform != "win32" or platform_machine != "AMD64"
+flatbuffers==26.12.11
+mpmath==1.3.0
+packaging==26.4
+protobuf==7.37.0
+sympy==1.14.0

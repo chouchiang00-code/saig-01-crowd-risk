@@ -1,0 +1,132 @@
+"""仅监听本机。数据文件只读，检测不落盘，配置及人工复核结果写入 state。"""
+import argparse, json, socket, datetime, traceback, webbrowser, csv, uuid, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+from detect import *
+STATE=Path(os.getenv('SAIG01_STATE',BASE/'state'))
+STATE.mkdir(exist_ok=True,parents=True)
+CONFIG=STATE/'levels.json'
+REVIEW=STATE/'reviews.jsonl'
+DEFAULT=[10,25,50]
+DISK=threading.Lock()
+def check_levels(v):
+    if not isinstance(v,list) or len(v)!=3 or any(type(k) not in (int,float) or not 0<k<=100000 for k in v) or not v[0]<v[1]<v[2]:
+        raise ValueError("三项阈值应大于 0、严格递增且不超过 10 万。")
+    return v
+def settings():
+    try:return check_levels(json.loads(CONFIG.read_text()))
+    except (OSError,ValueError):return DEFAULT
+def logs():
+    if not REVIEW.is_file():return []
+    data=[]
+    for r in REVIEW.read_text('utf8').splitlines()[-100:]:
+        try:data.append(json.loads(r))
+        except ValueError:pass
+    return data[::-1]
+def examples():
+    # 严格仅读取图序和时基字段。没有读取 GT 或库中任何框与计数文件。
+    root=ROOT/'05_CrowdSim2'
+    result={}
+    if (root/'index.csv').is_file():
+        with open(root/'index.csv',encoding='utf-8-sig') as f:
+            for r in csv.DictReader(f):
+                if r['package'] not in ('Sun','Snow'):continue
+                path=(root/r['image']).resolve()
+                if not path.is_relative_to(root.resolve()) or path.suffix.lower()!='.jpg':continue
+                result.setdefault(r['package'],[]).append((float(r['time_s']),path))
+    for key in list(result):
+        result[key].sort()
+        if len(result[key])!=750 or any(abs(t-i/25)>1e-5 for i,(t,p) in enumerate(result[key])):del result[key]
+    if not result and (BASE/'example/001.jpg').is_file():
+        result['Demo']=[(i*.4,p) for i,p in enumerate(sorted((BASE/'example').glob('*.jpg')))]
+    return result
+def save_review(r):
+    if r.get("status") not in ("已确认","误报","已忽略"):raise ValueError("请选择复核意见。")
+    row={"id":uuid.uuid4().hex[:12],"at":datetime.datetime.now().isoformat(timespec="seconds")}
+    for key in ("sha","status","source","risk","count","density","levels","polygon","stamp","entry","exit"):
+        row[key]=r[key]
+    with REVIEW.open("a",encoding="utf8") as f:f.write(json.dumps(row,ensure_ascii=False)+"\n")
+    return row
+
+class API(BaseHTTPRequestHandler):
+    def log_message(self, *a):pass
+    def respond(self,data,code=200,mime="application/json; charset=utf-8"):
+        if not isinstance(data,bytes):data=json.dumps(data,ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type",mime)
+        self.send_header("Content-Length",str(len(data)))
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Cache-Control","no-store")
+        self.send_header("Content-Security-Policy","default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+        self.end_headers()
+        self.wfile.write(data)
+    def handle_call(self,post):
+        allowed=[h+":"+str(self.server.server_port) for h in ("127.0.0.1","localhost")]
+        host=self.headers.get("Host")
+        if host not in allowed or self.headers.get("Origin","http://"+host)!="http://"+host:return self.respond({},403)
+        u=urlparse(self.path)
+        if post:
+            cap=20*1024*1024 if u.path=="/infer" else 16384
+            size=int(self.headers.get("Content-Length",0))
+            if not 0<size<=cap:raise ValueError("空文件或体积超限，请选择不超过 20 MB 的图片。")
+            body=self.rfile.read(size)
+            if u.path=="/infer":return self.respond(detector.detect(body))
+            data=json.loads(body)
+            with DISK:
+                if u.path=="/levels":
+                    value=check_levels(data)
+                    tmp=CONFIG.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(value))
+                    tmp.replace(CONFIG)
+                    return self.respond(value)
+                if u.path=="/review":return self.respond(save_review(data))
+        elif u.path=="/meta":
+            return self.respond({"levels":settings(),"logs":logs(),"device":detector.sess.get_providers()[0].split("Execution")[0],"model":detector.label,"load":detector.load_ms,"warm":warm,"scenes":{k:[t for t,_ in v] for k,v in scenes.items()}})
+        elif u.path=="/sample":
+            q=parse_qs(u.query);k=q["scene"][0];idx=int(q["frame"][0])
+            if idx<0 or k not in scenes or idx>=len(scenes[k]) or not scenes[k][idx][1].is_file():
+                raise ValueError("图片组不可用，请检查 SAIG_DATA_ROOT 或导入本地图片。")
+            return self.respond(scenes[k][idx][1].read_bytes(),mime="image/jpeg")
+        elif u.path in ("/","/app.js","/style.css","/logic.js"):
+            name,mime={"/":("index.html","text/html"),"/app.js":("app.js","application/javascript"),"/logic.js":("logic.js","application/javascript"),"/style.css":("style.css","text/css")}[u.path]
+            return self.respond((BASE/name).read_bytes(),mime=mime+"; charset=utf-8")
+        return self.respond({"error":"入口不存在"},404)
+    def dispatch(self,post):
+        try:self.handle_call(post)
+        except (BrokenPipeError,ConnectionError):pass
+        except (ValueError,KeyError,IndexError,TypeError) as e:self.respond({"error":str(e)[:180]},400)
+        except Exception:
+            traceback.print_exc()
+            self.respond({"error":"处理异常，请检查文件、磁盘空间或重启后重试。"},500)
+    def do_GET(self):self.dispatch(False)
+    def do_POST(self):self.dispatch(True)
+
+class Local(ThreadingHTTPServer):
+    allow_reuse_address=False
+    def server_bind(self):
+        if hasattr(socket,"SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+        super().server_bind()
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument("--port",type=int,default=int(os.getenv("SAIG01_PORT",8001)))
+    p.add_argument("--open",action="store_true")
+    p.add_argument("--check",action="store_true")
+    args=p.parse_args()
+    scenes=examples()
+    print("本地环境",sys.version.split()[0],"ONNX Runtime",ort.__version__,"数据",ROOT,"图序",list(scenes) or "缺少图序，请指定 SAIG_DATA_ROOT 后重启。仍可导入本地图片。")
+    detector=Detector()
+    warm=detector.predict(Image.new("RGB",(640,640)))[1]["infer"]
+    if detector.large:warm=round(warm+detector.large.predict(Image.new("RGB",(640,640)))[1]["infer"],2)
+    print(detector.label,MODEL,detector.sess.get_providers(),"模型加载",detector.load_ms,"ms 预热",warm,"ms")
+    if args.check:sys.exit(0)
+    try:http=Local(("127.0.0.1",args.port),API)
+    except OSError:http=Local(("127.0.0.1",0),API)
+    url="http://127.0.0.1:"+str(http.server_port)
+    (STATE/"url.txt").write_text(url)
+    print("客流研判已启动",url,"按 Ctrl+C 退出",flush=True)
+    if args.open:webbrowser.open(url)
+    try:http.serve_forever()
+    except KeyboardInterrupt:pass
+    finally:http.server_close()

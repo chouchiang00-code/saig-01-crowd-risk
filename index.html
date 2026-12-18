@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>江岸 · 客流研判台</title><link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css"></head>
+<body>
+<header><div class="wrap flex"><div class="brand"><svg width="35" height="35" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><path d="M4 15V6H13 M23 6H32V15 M32 22V30H23 M13 30H4V22"/><path d="M11 21V16M18 24V11M25 21V16"/></svg> 江岸 <b>客流研判台</b></div><i class="grow"></i><span class="status" id="device">正在连接本机</span><button id="history">复核记录 <span id="total">0</span></button><button id="reset">复位演示</button></div></header>
+<main class="wrap">
+<div class="flex intro"><div><h1>区域客流分析</h1><p>仅供人工复核 · 禁用监控素材 · 本机处理，图片不留存</p></div><i class="grow"></i>
+<button id="clear">清空</button><button id="demo">样例试跑</button><button id="group">连续图片</button><button class="primary" id="upload">＋ 导入图片</button>
+<input id="file" type="file" accept="image/jpeg,image/png,image/webp,image/bmp" hidden>
+</div>
+<div id="alert" hidden><span id="error"></span><button id="retry">重试</button><button id="dismiss">收起</button></div>
+<div id="progress"><div id="bar"></div></div>
+<div class="layout">
+<section class="view">
+<div class="flex top"><div class="title" id="picture">图片预览</div><i class="grow"></i><div class="tabs" id="modes"><button data-mode="plain">原图</button><button class="chosen" data-mode="box">检测框</button><button data-mode="heat">热力图</button></div></div>
+<div id="drop">
+<div id="empty"><strong>拖入一张合规图片</strong><br>JPG / PNG / BMP / WebP · 单张不超过 20 MB</div><canvas id="stage" hidden></canvas>
+<div id="legend" hidden>稀疏 <i></i> 密集</div>
+<div id="badge" hidden>合成图 · CrowdSim2</div>
+</div>
+<div class="flex tool"><button id="draw">绘制选区</button><button id="finish" class="primary" hidden>闭合选区</button><button id="undo">撤销</button><button id="all">全图</button><span id="gates" hidden><button id="gate">画出入口</button> <button id="reverse">调转方向</button></span><i class="grow"></i><span id="area">全图 100%</span></div>
+<div class="tip" id="hint">按检测框底边中点计数，边界计入。拖动顶点可微调选区。</div>
+<div class="flex play" id="playback" hidden><button id="play">暂停</button><button id="back">上一张</button><input id="seek" type="range" min="0" max="0" value="0"><button id="next">下一张</button><span id="pos"></span></div>
+</section>
+<aside>
+<section class="info">
+<div class="flex"><div class="title">实时研判</div><i class="grow"></i><span id="risk">等待图片</span></div>
+<div class="stats"><div><small id="countTitle">全图人数</small><strong id="count">—</strong> 人</div><div><small>相对密度</small><strong id="density">—</strong> 人 / 图</div></div>
+<div class="scale" id="scale"><span>蓝 · 低</span><span>黄 · 关注</span><span>橙 · 较高</span><span>红 · 高</span></div>
+<div id="explain">相对密度 = 区域人数 ÷ 选区面积占比</div>
+</section>
+<section class="settings"><div class="flex"><div class="title">密度阈值</div><i class="grow"></i><button class="link" id="defaults">恢复默认</button></div>
+<div id="inputs"><label>黄色 ≥<input id="l0" type="number" step="0.1" min="0.1" value="10"></label><label>橙色 ≥<input id="l1" type="number" step="0.1" min="0.1" value="25"></label><label>红色 ≥<input id="l2" type="number" step="0.1" min="0.1" value="50"></label></div>
+<div class="flex"><small id="levelNote">严格递增 · 等值进入高一级</small><i class="grow"></i><button class="primary" id="save">保存阈值</button></div></section>
+<section><div class="flex"><div class="title">人工复核</div><i class="grow"></i><span id="reviewState">待复核</span></div>
+<div id="review"><button data-status="已确认">确认提示</button><button data-status="误报">标为误报</button><button data-status="已忽略">忽略</button></div></section>
+</aside>
+</div>
+<section class="timeline"><div class="flex"><div class="title">出入口与趋势</div><span id="range">单张图片</span><i class="grow"></i><span id="elapsed">等待处理</span></div>
+<div class="forecast">
+<div class="traffic"><div>累计进入 <strong id="entry">—</strong></div><div>累计离开 <strong id="exit">—</strong></div><div>10 分钟后 <strong id="future">—</strong></div></div>
+<div id="chartbox"><canvas id="chart" hidden></canvas><span id="lack">数据不足，请导入同场景带时间信息的连续图片。</span></div></div>
+<small id="method">过线统计限当前图组。短时趋势用于辅助研判，不自动处置。</small></section>
+<div id="details"></div>
+</main>
+<dialog id="groups"><div class="flex"><h2>连续图片分析</h2><i class="grow"></i><button data-close>关闭</button></div>
+<p>每组仅限一个固定视角。所有研判依据已处理的图片。</p>
+<h3>本地合成样例</h3>
+<div id="scenes" class="flex"></div>
+<h3>导入有时基的图片组</h3>
+<p>按文件名自然顺序排列。相同内容仅处理一次，最多 150 张。请填写真实等间隔采样秒数，缺帧或变间隔请分组导入。</p>
+<div class="flex">每张间隔 <input id="step" type="number" min=".01" max="5" step=".01" placeholder="0.01–5"> 秒 <i class="grow"></i><button id="selectMany" class="primary">选择多张图片</button></div>
+<input type="file" id="many" accept="image/jpeg,image/png,image/webp,image/bmp" multiple hidden>
+</dialog>
+<dialog id="records"><div class="flex"><h2>本机复核记录</h2><i class="grow"></i><button data-close>关闭</button></div><p>最近 100 条操作保存在本机，按时间倒序。摘要可与输入图片 SHA-256 比对。</p><div id="rows"></div></dialog>
+<div id="toast" hidden></div>
+<script src="/logic.js"></script><script src="/app.js"></script>
+</body></html>
