@@ -1,5 +1,7 @@
 """仅监听本机。数据文件只读，检测不落盘，配置及人工复核结果写入 state。"""
 import argparse, json, socket, datetime, traceback, webbrowser, csv, uuid, sys
+import sqlite3, time
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from detect import *
@@ -7,22 +9,58 @@ STATE=Path(os.getenv('SAIG01_STATE',BASE/'state'))
 STATE.mkdir(exist_ok=True,parents=True)
 CONFIG=STATE/'levels.json'
 REVIEW=STATE/'reviews.jsonl'
+DB=STATE/'crowd01.sqlite3'
 DEFAULT=[10,25,50]
 DISK=threading.Lock()
 def check_levels(v):
     if not isinstance(v,list) or len(v)!=3 or any(type(k) not in (int,float) or not 0<k<=100000 for k in v) or not v[0]<v[1]<v[2]:
         raise ValueError("三项阈值应大于 0、严格递增且不超过 10 万。")
     return v
+def init_db():
+    """保留旧文件。重复启动时接收仍在运行的旧版新增记录，不覆盖新版修改。"""
+    with closing(sqlite3.connect(DB,timeout=10)) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("""CREATE TABLE IF NOT EXISTS thresholds(
+            id INTEGER PRIMARY KEY CHECK(id=1), yellow REAL, orange REAL, red REAL,
+            changed_ns INTEGER NOT NULL, CHECK(0<yellow AND yellow<orange AND orange<red AND red<=100000))""")
+        con.execute("""CREATE TABLE IF NOT EXISTS reviews(
+            seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, at TEXT NOT NULL,
+            status TEXT NOT NULL, detail TEXT NOT NULL)""")
+        con.execute("INSERT OR IGNORE INTO thresholds VALUES (1,?,?,?,0)", DEFAULT)
+        if CONFIG.is_file():
+            try:
+                stamp=CONFIG.stat().st_mtime_ns
+                levels=check_levels(json.loads(CONFIG.read_text(encoding="utf-8-sig")))
+            except ValueError:
+                print("旧阈值无效，保留数据库设置。",file=sys.stderr)
+            else:
+                con.execute("UPDATE thresholds SET yellow=?,orange=?,red=?,changed_ns=? WHERE changed_ns<?",
+                            (*levels,stamp,stamp))
+        if REVIEW.is_file():
+            with REVIEW.open(encoding="utf-8-sig") as rows:
+                for n,line in enumerate(rows,1):
+                    try:
+                        row=json.loads(line)
+                        if not all(isinstance(row[k],str) for k in ("id","at","status")):
+                            raise ValueError()
+                    except (ValueError,KeyError,TypeError):
+                        print(f"旧复核日志第 {n} 行无法识别，已保留原文件。",file=sys.stderr)
+                        continue
+                    con.execute("INSERT INTO reviews(id,at,status,detail) VALUES (?,?,?,?) ON CONFLICT(id) DO NOTHING",
+                                (row["id"],row["at"],row["status"],line.strip()))
+
 def settings():
-    try:return check_levels(json.loads(CONFIG.read_text()))
-    except (OSError,ValueError):return DEFAULT
+    with closing(sqlite3.connect(DB)) as con:
+        return list(con.execute("SELECT yellow,orange,red FROM thresholds WHERE id=1").fetchone())
+
+def save_levels(levels):
+    with closing(sqlite3.connect(DB)) as con, con:
+        con.execute("UPDATE thresholds SET yellow=?,orange=?,red=?,changed_ns=? WHERE id=1",
+                    (*check_levels(levels),time.time_ns()))
+
 def logs():
-    if not REVIEW.is_file():return []
-    data=[]
-    for r in REVIEW.read_text('utf8').splitlines()[-100:]:
-        try:data.append(json.loads(r))
-        except ValueError:pass
-    return data[::-1]
+    with closing(sqlite3.connect(DB)) as con:
+        return [json.loads(row[0]) for row in con.execute("SELECT detail FROM reviews ORDER BY seq DESC LIMIT 100")]
 def examples():
     # 严格仅读取图序和时基字段。没有读取 GT 或库中任何框与计数文件。
     root=ROOT/'05_CrowdSim2'
@@ -45,7 +83,9 @@ def save_review(r):
     row={"id":uuid.uuid4().hex[:12],"at":datetime.datetime.now().isoformat(timespec="seconds")}
     for key in ("sha","status","source","risk","count","density","levels","polygon","stamp","entry","exit"):
         row[key]=r[key]
-    with REVIEW.open("a",encoding="utf8") as f:f.write(json.dumps(row,ensure_ascii=False)+"\n")
+    with closing(sqlite3.connect(DB)) as con, con:
+        con.execute("INSERT INTO reviews(id,at,status,detail) VALUES (?,?,?,?)",
+                    (row["id"],row["at"],row["status"],json.dumps(row,ensure_ascii=False)))
     return row
 
 class API(BaseHTTPRequestHandler):
@@ -74,14 +114,11 @@ class API(BaseHTTPRequestHandler):
             data=json.loads(body)
             with DISK:
                 if u.path=="/levels":
-                    value=check_levels(data)
-                    tmp=CONFIG.with_suffix(".tmp")
-                    tmp.write_text(json.dumps(value))
-                    tmp.replace(CONFIG)
-                    return self.respond(value)
+                    save_levels(data)
+                    return self.respond(data)
                 if u.path=="/review":return self.respond(save_review(data))
         elif u.path=="/meta":
-            return self.respond({"levels":settings(),"logs":logs(),"device":detector.sess.get_providers()[0].split("Execution")[0],"model":detector.label,"load":detector.load_ms,"warm":warm,"scenes":{k:[t for t,_ in v] for k,v in scenes.items()}})
+            return self.respond({"storage":"crowd01.sqlite3","levels":settings(),"logs":logs(),"device":detector.sess.get_providers()[0].split("Execution")[0],"model":detector.label,"load":detector.load_ms,"warm":warm,"scenes":{k:[t for t,_ in v] for k,v in scenes.items()}})
         elif u.path=="/sample":
             q=parse_qs(u.query);k=q["scene"][0];idx=int(q["frame"][0])
             if idx<0 or k not in scenes or idx>=len(scenes[k]) or not scenes[k][idx][1].is_file():
@@ -114,6 +151,7 @@ if __name__=="__main__":
     p.add_argument("--open",action="store_true")
     p.add_argument("--check",action="store_true")
     args=p.parse_args()
+    init_db()
     scenes=examples()
     print("本地环境",sys.version.split()[0],"ONNX Runtime",ort.__version__,"数据",ROOT,"图序",list(scenes) or "缺少图序，请指定 SAIG_DATA_ROOT 后重启。仍可导入本地图片。")
     detector=Detector()
@@ -121,8 +159,15 @@ if __name__=="__main__":
     if detector.large:warm=round(warm+detector.large.predict(Image.new("RGB",(640,640)))[1]["infer"],2)
     print(detector.label,MODEL,detector.sess.get_providers(),"模型加载",detector.load_ms,"ms 预热",warm,"ms")
     if args.check:sys.exit(0)
-    try:http=Local(("127.0.0.1",args.port),API)
-    except OSError:http=Local(("127.0.0.1",0),API)
+    # 旧演示端口 8011 已由第 11 题保留。只在本题的备用端口重试。
+    port=8001 if args.port==8011 else args.port
+    for candidate in dict.fromkeys((port,8001,8101,8201)):
+        try:
+            http=Local(("127.0.0.1",candidate),API)
+            break
+        except OSError as exc:
+            if exc.errno not in (13,48,98,10013,10048):raise
+    else:raise SystemExit("本题首选和备用端口均已占用，请指定空闲的本题端口。")
     url="http://127.0.0.1:"+str(http.server_port)
     (STATE/"url.txt").write_text(url)
     print("客流研判已启动",url,"按 Ctrl+C 退出",flush=True)
